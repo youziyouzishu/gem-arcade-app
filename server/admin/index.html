@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#152820">
+    <title>宝石游乐场管理后台</title>
+    <link rel="stylesheet" href="./styles.css">
+    <script type="module" src="./admin.js"></script>
+  </head>
+  <body>
+    <main class="gate" id="gate">
+      <section class="gate-card" aria-labelledby="gate-title">
+        <div class="brand-mark" aria-hidden="true"><span></span></div>
+        <p class="gate-brand">宝石游乐场</p>
+        <h1 id="gate-title">管理后台</h1>
+        <p id="gate-loading" class="gate-description" role="status">正在检查登录状态…</p>
+        <form id="login-form" hidden>
+          <label for="admin-key">管理员密钥</label>
+          <input id="admin-key" name="key" type="password" autocomplete="current-password" required>
+          <p class="form-error" id="login-error" role="alert" hidden></p>
+          <button class="primary-button" id="login-button" type="submit">登录后台</button>
+        </form>
+      </section>
+    </main>
+
+    <div class="shell" id="shell" hidden>
+      <aside class="sidebar" aria-label="后台导航">
+        <a class="brand" href="#overview" aria-label="宝石游乐场总览">
+          <div class="brand-mark" aria-hidden="true"><span></span></div>
+          <span class="brand-name">宝石游乐场<small>管理后台</small></span>
+        </a>
+
+        <nav class="main-nav" aria-label="主要页面">
+          <a href="#overview" data-route="overview" aria-current="page"><span class="nav-icon" aria-hidden="true">▦</span>总览</a>
+          <a href="#rounds" data-route="rounds"><span class="nav-icon" aria-hidden="true">≡</span>对局记录</a>
+          <a href="#games" data-route="games"><span class="nav-icon" aria-hidden="true">◈</span>游戏设置</a>
+        </nav>
+
+        <div class="sidebar-footer">
+          <span class="environment-dot" aria-hidden="true"></span>
+          试玩环境
+        </div>
+      </aside>
+
+      <main class="workspace" id="workspace">
+        <header class="workspace-header">
+          <span class="mobile-environment"><span class="environment-dot" aria-hidden="true"></span>试玩环境</span>
+          <div class="header-actions">
+            <button class="secondary-button" id="refresh-button" type="button"><span aria-hidden="true">↻</span> 刷新数据</button>
+            <button class="plain-button" id="logout-button" type="button">退出登录</button>
+          </div>
+        </header>
+        <div class="main-content">
+          <p class="notice" id="notice" role="status" hidden></p>
+
+          <section id="view-overview" aria-labelledby="overview-title">
+            <header class="page-heading">
+              <h1 id="overview-title">总览</h1>
+              <p>查看试玩账号、宝石余额与最近对局。</p>
+            </header>
+
+            <dl class="metrics">
+              <div class="metric">
+                <dt><span class="metric-mark metric-player" aria-hidden="true">●</span>试玩账号</dt>
+                <dd id="count-players">—</dd>
+              </div>
+              <div class="metric">
+                <dt><span class="metric-mark metric-round" aria-hidden="true">▦</span>累计对局</dt>
+                <dd id="count-rounds">—</dd>
+              </div>
+              <div class="metric">
+                <dt><span class="metric-mark metric-gem" aria-hidden="true">◆</span>试玩宝石总余额</dt>
+                <dd id="count-gems">—</dd>
+              </div>
+            </dl>
+
+            <section class="surface" aria-labelledby="latest-title">
+              <header class="surface-heading">
+                <div>
+                  <h2 id="latest-title">最近对局</h2>
+                  <p>每局结束后，宝石投入和返还会记在这里。</p>
+                </div>
+                <a class="action-link" href="#rounds">查看记录 <span aria-hidden="true">→</span></a>
+              </header>
+              <div id="latest-rounds"></div>
+            </section>
+
+            <section class="planned" aria-labelledby="planned-title">
+              <h2 id="planned-title">待接入模块</h2>
+              <ul class="planned-list">
+                <li>用户与实名</li>
+                <li>工会与卡商</li>
+                <li>套餐与商城</li>
+                <li>财务</li>
+              </ul>
+            </section>
+          </section>
+
+          <section id="view-rounds" aria-labelledby="rounds-title" hidden>
+            <header class="page-heading">
+              <h1 id="rounds-title">对局记录</h1>
+              <p>查看最近 50 局，可按游戏筛选。</p>
+            </header>
+            <div class="surface">
+              <div class="surface-heading filter-bar">
+                <div class="filter">
+                  <label for="game-filter">游戏</label>
+                  <select id="game-filter">
+                    <option value="">全部游戏</option>
+                  </select>
+                </div>
+                <span class="table-count" id="table-count" role="status"></span>
+              </div>
+              <div id="all-rounds"></div>
+            </div>
+          </section>
+
+          <section id="view-games" aria-labelledby="games-title" hidden>
+            <header class="page-heading">
+              <h1 id="games-title">游戏设置</h1>
+              <p>暂停后，玩家不能开启该游戏的新对局。已结算的记录仍可查看。</p>
+            </header>
+            <ul class="game-list" id="game-list"></ul>
+          </section>
+        </div>
+      </main>
+    </div>
+  </body>
+</html>

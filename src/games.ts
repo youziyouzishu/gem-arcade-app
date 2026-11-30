@@ -1,6 +1,8 @@
 export type GameId = 'escape' | 'guardian' | 'gold' | 'boxes'
 export type GameMode = 'normal' | 'hard'
 
+export const startingBalance = 500
+
 interface Game {
   id: GameId
   name: string

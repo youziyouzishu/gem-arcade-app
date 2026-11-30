@@ -1,9 +1,10 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { games, type GameId, type GameMode } from './games';
+import { games, startingBalance, type GameId, type GameMode } from './games';
+
+export { startingBalance };
 
 const storageKey = 'gem-arcade/progress/v1';
 const historyLimit = 50;
-export const startingBalance = 500;
 
 export type RoundSummary = {
   gameId: GameId;

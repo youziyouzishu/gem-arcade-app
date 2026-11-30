@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   BackHandler,
@@ -13,15 +13,8 @@ import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import { GameScreen } from './src/GameScreen';
 import { games, type GameId } from './src/games';
-import {
-  addRound,
-  loadProgress,
-  newProgress,
-  saveProgress,
-  startingBalance,
-  type Progress,
-  type RoundSummary,
-} from './src/progress';
+import { startingBalance, type Progress } from './src/progress';
+import { useArcadeProgress } from './src/useArcadeProgress';
 
 type Screen = 'lobby' | 'history' | GameId;
 
@@ -58,78 +51,45 @@ export default function App() {
 
 function Arcade() {
   const [screen, setScreen] = useState<Screen>('lobby');
-  const [progress, setProgress] = useState<Progress | null>(null);
-  const [storageError, setStorageError] = useState(false);
-  const progressRef = useRef<Progress | null>(null);
-  const writes = useRef<Promise<void>>(Promise.resolve());
+  const { progress, enabledGames, loadError, status, retry, play, refill, refresh } = useArcadeProgress();
   const isGame = screen !== 'lobby' && screen !== 'history';
-
-  useEffect(() => {
-    let active = true;
-    async function restore() {
-      let loaded = newProgress;
-      try {
-        loaded = await loadProgress();
-      } catch {
-        if (active) setStorageError(true);
-      }
-      if (active) {
-        progressRef.current = loaded;
-        setProgress(loaded);
-      }
-    }
-    void restore();
-    return () => { active = false; };
-  }, []);
 
   useEffect(() => {
     if (screen === 'lobby') return;
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
       setScreen('lobby');
+      void refresh();
       return true;
     });
     return () => subscription.remove();
-  }, [screen]);
+  }, [refresh, screen]);
 
-  function updateProgress(next: Progress) {
-    progressRef.current = next;
-    setProgress(next);
-    writes.current = writes.current
-      .then(() => saveProgress(next))
-      .then(() => setStorageError(false), () => setStorageError(true));
-  }
-
-  function settle(round: RoundSummary) {
-    if (progressRef.current === null) return false;
-    const next = addRound(progressRef.current, round);
-    if (next === null) return false;
-    updateProgress(next);
-    return true;
-  }
-
-  function refill() {
-    const current = progressRef.current;
-    if (current?.balance !== 0) return;
-    updateProgress({ ...current, balance: startingBalance });
+  function showLobby() {
+    setScreen('lobby');
+    void refresh();
   }
 
   return (
     <SafeAreaView style={styles.window}>
       {progress === null ? (
         <View style={styles.loading}>
-          <ActivityIndicator color={palette.accent} accessibilityLabel="载入试玩进度" />
+          {loadError ? (
+            <>
+              <Text accessibilityLiveRegion="polite" style={styles.storageError}>{loadError}</Text>
+              <Pressable accessibilityRole="button" onPress={retry} style={styles.primary}>
+                <Text style={styles.primaryLabel}>重新连接</Text>
+              </Pressable>
+            </>
+          ) : <ActivityIndicator color={palette.accent} accessibilityLabel="载入试玩进度" />}
         </View>
       ) : (
         <>
           <ScrollView key={screen} style={styles.scroll} contentContainerStyle={styles.content}>
-            {storageError && (
-              <Text accessibilityLiveRegion="polite" style={styles.storageError}>
-                无法保存或读取本地进度。你可以继续试玩。
-              </Text>
-            )}
+            {status ? <Text accessibilityLiveRegion="polite" style={styles.storageError}>{status}</Text> : null}
             {screen === 'lobby' && (
               <Lobby
                 balance={progress.balance}
+                enabledGames={enabledGames}
                 openGame={setScreen}
                 refill={refill}
               />
@@ -139,15 +99,16 @@ function Arcade() {
               <GameScreen
                 gameId={screen}
                 balance={progress.balance}
-                onBack={() => setScreen('lobby')}
-                onSettle={settle}
+                enabled={enabledGames[screen]}
+                onBack={showLobby}
+                onSettle={play}
               />
             )}
           </ScrollView>
           {!isGame && (
             <View style={styles.navigation}>
               <View style={styles.navContent} accessibilityRole="tablist">
-                <NavTab name="大厅" symbol="◆" active={screen === 'lobby'} onPress={() => setScreen('lobby')} />
+                <NavTab name="大厅" symbol="◆" active={screen === 'lobby'} onPress={showLobby} />
                 <NavTab name="记录" symbol="≡" active={screen === 'history'} onPress={() => setScreen('history')} />
               </View>
             </View>
@@ -197,13 +158,17 @@ function NavTab({
 
 function Lobby({
   balance,
+  enabledGames,
   openGame,
   refill,
 }: {
   balance: number;
+  enabledGames: Record<GameId, boolean>;
   openGame: (game: GameId) => void;
   refill: () => void;
 }) {
+  const firstGame = gameRows.flat().find((gameId) => enabledGames[gameId]);
+
   return (
     <View style={styles.lobby}>
       <View style={styles.header}>
@@ -225,11 +190,13 @@ function Lobby({
         <Text style={styles.heroCopy}>选个玩法，随时来一局。</Text>
         <Pressable
           accessibilityRole="button"
-          onPress={() => openGame('escape')}
-          style={({ pressed }) => [styles.primary, pressed && styles.pressed]}
+          accessibilityState={{ disabled: firstGame === undefined }}
+          disabled={firstGame === undefined}
+          onPress={() => { if (firstGame) openGame(firstGame); }}
+          style={({ pressed }) => [styles.primary, (pressed || !firstGame) && styles.pressed]}
         >
-          <Text style={styles.primaryLabel}>开始试玩</Text>
-          <Text style={styles.primaryArrow}>→</Text>
+          <Text style={styles.primaryLabel}>{firstGame ? '开始试玩' : '暂无开放游戏'}</Text>
+          {firstGame && <Text style={styles.primaryArrow}>→</Text>}
         </Pressable>
       </View>
 
@@ -245,11 +212,14 @@ function Lobby({
           <View key={row[0]} style={styles.cardRow}>
             {row.map((gameId) => {
               const game = games[gameId];
+              const enabled = enabledGames[gameId];
               return (
                 <Pressable
                   key={gameId}
                   accessibilityRole="button"
-                  accessibilityLabel={game.name}
+                  accessibilityLabel={enabled ? game.name : `${game.name}，暂停试玩`}
+                  accessibilityState={{ disabled: !enabled }}
+                  disabled={!enabled}
                   onPress={() => openGame(gameId)}
                   style={({ pressed }) => [styles.card, { borderColor: game.darkColor }, pressed && styles.pressed]}
                 >
@@ -257,10 +227,10 @@ function Lobby({
                     <View style={[styles.cardEmblem, { backgroundColor: game.darkColor }]}>
                       <Text style={[styles.cardSymbol, { color: game.color }]}>{game.symbol}</Text>
                     </View>
-                    <Text style={styles.cardArrow}>↗</Text>
+                    {enabled && <Text style={styles.cardArrow}>↗</Text>}
                   </View>
                   <Text style={styles.cardTitle}>{game.name}</Text>
-                  <Text style={styles.cardDescription}>{game.short}</Text>
+                  <Text style={styles.cardDescription}>{enabled ? game.short : '暂停试玩'}</Text>
                 </Pressable>
               );
             })}
@@ -311,7 +281,7 @@ function History({ progress }: { progress: Progress }) {
 
 const styles = StyleSheet.create({
   window: { flex: 1, backgroundColor: palette.background },
-  loading: { flex: 1, alignItems: 'center', justifyContent: 'center' },
+  loading: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 16, gap: 10 },
   scroll: { flex: 1 },
   content: { paddingHorizontal: 16, paddingBottom: 20, alignItems: 'center' },
   lobby: { width: '100%', maxWidth: 560, gap: 16, paddingTop: 10 },

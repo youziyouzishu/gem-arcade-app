@@ -1,6 +1,6 @@
 # 宝石游乐场
 
-面向 iOS 和 Android 的手机 App。当前版本用于看界面和体验一局完整的游戏流程。
+面向 iOS 和 Android 的手机 App。当前版本包含试玩 App 和本机管理后台。
 
 ## 首轮界面
 
@@ -8,7 +8,7 @@
 
 - 大厅显示试玩宝石余额和四个游戏入口。每款游戏用单独的颜色标识。
 - 对局页依次显示规则、模式、可选位置、宝石档位和揭晓按钮。选满以后可以揭晓，结算时会标出结果、投入和返还。
-- 记录页显示最近 50 局的游戏、时间和宝石变化。试玩进度保存在当前设备。
+- 记录页显示最近 50 局的游戏、时间和宝石变化。单机试玩保存到当前设备，连接后台后保存到服务端。
 
 | 需求里的玩法 | 原型里的名称 | 试玩规则 |
 | --- | --- | --- |
@@ -34,7 +34,7 @@
 
 ## 本地运行
 
-使用 Node.js 22.13+、24.3+ 或 26。安装依赖后启动 Expo。
+使用 Node.js 22.18+、24.3+ 或 26。安装依赖后启动 Expo。
 
 ```sh
 npm ci
@@ -42,3 +42,21 @@ npm start
 ```
 
 使用兼容 Expo SDK 58 的 Expo Go 扫码。也可以运行 `npm run web` 在浏览器里查看手机布局。运行 `npm run typecheck` 检查 TypeScript，运行 `npm run build:web` 导出网页预览。
+
+## 管理后台
+
+[后台界面预览](design/后台界面.jpg)
+
+后台可以查看试玩账号数、累计对局、宝石总余额和最新 50 局记录，并暂停或开启每款游戏。连接版试玩由服务端结算，退出或重启服务后对局和设置仍保存在 SQLite。实名、工会卡商、套餐商城和财务还在设计阶段。
+
+在 Mac 或 Linux 上，构建连接版试玩后启动本机服务。
+
+```sh
+npm ci
+EXPO_PUBLIC_API_URL=/ npm run build:web
+export GEM_ADMIN_KEY="$(node -p "require('node:crypto').randomBytes(24).toString('hex')")"
+printf '%s\n' "$GEM_ADMIN_KEY"
+npm run server
+```
+
+打开 [试玩 App](http://localhost:8772/) 和 [管理后台](http://localhost:8772/admin/)。后台使用终端生成的密钥登录。服务只监听本机，数据库默认在 `server/data/arcade.sqlite`。用 `GEM_PORT` 修改端口，用 `GEM_DB_PATH` 指定数据库文件。单机试玩进度独立保存。

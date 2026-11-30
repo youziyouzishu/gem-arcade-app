@@ -6,17 +6,17 @@ import {
   getChoices,
   getGameRule,
   getMaxSelections,
-  settleRound,
   type GameId,
   type GameMode,
 } from './games';
-import type { RoundSummary } from './progress';
+import { TrialServiceError, type RoundResult, type TrialRound } from './remoteProgress';
 
 type GameScreenProps = {
   gameId: GameId;
   balance: number;
+  enabled: boolean;
   onBack: () => void;
-  onSettle: (record: RoundSummary) => boolean;
+  onSettle: (round: TrialRound) => Promise<RoundResult>;
 };
 
 const modeLabels: Record<GameMode, string> = {
@@ -47,16 +47,19 @@ export function GameScreen(props: GameScreenProps) {
   return <GameRound key={props.gameId} {...props} />;
 }
 
-function GameRound({ gameId, balance, onBack, onSettle }: GameScreenProps) {
+function GameRound({ gameId, balance, enabled, onBack, onSettle }: GameScreenProps) {
   const game = games[gameId];
   const stakes = getAllowedStakes(gameId);
   const maxSelections = getMaxSelections(gameId);
   const [mode, setMode] = useState<GameMode>('normal');
   const [selections, setSelections] = useState<number[]>([]);
   const [stake, setStake] = useState(stakes[0]);
-  const [result, setResult] = useState<ReturnType<typeof settleRound> | null>(null);
-  const [settlementFailed, setSettlementFailed] = useState(false);
+  const [result, setResult] = useState<RoundResult | null>(null);
+  const [failure, setFailure] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const busy = useRef(false);
   const settled = useRef(false);
+  const pending = useRef<TrialRound | null>(null);
 
   const choices = getChoices(gameId, mode);
   const columns = columnsByChoiceCount[choices.length] ?? 2;
@@ -64,25 +67,29 @@ function GameRound({ gameId, balance, onBack, onSettle }: GameScreenProps) {
   for (let offset = 0; offset < choices.length; offset += columns) {
     rows.push(choices.slice(offset, offset + columns).map((_, index) => offset + index));
   }
-  const canSettle = selections.length === maxSelections && stake <= balance;
+  const retrying = pending.current !== null;
+  const controlsLocked = submitting || retrying || !enabled;
+  const canSettle = !submitting && (retrying || (enabled && selections.length === maxSelections && stake <= balance));
   const boardLabel = boardLabels[gameId];
+  const error = failure || (!enabled ? '本游戏已暂停试玩。' : stake > balance ? '试玩宝石不足。' : '');
 
   function resetRound() {
     settled.current = false;
+    pending.current = null;
     setResult(null);
     setSelections([]);
-    setSettlementFailed(false);
+    setFailure('');
     if (stake > balance) setStake(stakes[0]);
   }
 
   function chooseMode(nextMode: GameMode) {
-    if (nextMode === mode) return;
+    if (nextMode === mode || busy.current || pending.current) return;
     setMode(nextMode);
     resetRound();
   }
 
   function toggleChoice(index: number) {
-    if (settled.current) return;
+    if (busy.current || pending.current || settled.current) return;
     setSelections((current) => {
       if (current.includes(index)) return current.filter((choice) => choice !== index);
       if (maxSelections === 1) return [index];
@@ -91,17 +98,31 @@ function GameRound({ gameId, balance, onBack, onSettle }: GameScreenProps) {
     });
   }
 
-  function revealRound() {
-    if (!canSettle || settled.current) return;
-    settled.current = true;
-    const nextResult = settleRound(gameId, mode, selections, stake);
-    if (!onSettle({ gameId, mode, stake, payout: nextResult.payout, won: nextResult.won })) {
-      settled.current = false;
-      setSettlementFailed(true);
-      return;
+  async function revealRound() {
+    if (!canSettle || busy.current || settled.current) return;
+    busy.current = true;
+    const request = pending.current ?? {
+      requestId: globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
+      gameId,
+      mode,
+      choices: selections,
+      stake,
+    };
+    pending.current = request;
+    setSubmitting(true);
+    setFailure('');
+    try {
+      const nextResult = await onSettle(request);
+      settled.current = true;
+      pending.current = null;
+      setResult(nextResult);
+    } catch (error) {
+      if (!(error instanceof TrialServiceError) || !error.retryable) pending.current = null;
+      setFailure(error instanceof TrialServiceError ? error.message : '本局未能揭晓，请重试。');
+    } finally {
+      busy.current = false;
+      setSubmitting(false);
     }
-    setSettlementFailed(false);
-    setResult(nextResult);
   }
 
   return (
@@ -110,6 +131,8 @@ function GameRound({ gameId, balance, onBack, onSettle }: GameScreenProps) {
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="返回游戏大厅"
+          accessibilityState={{ disabled: submitting }}
+          disabled={submitting}
           onPress={onBack}
           style={({ pressed }) => [styles.backButton, pressed && styles.pressed]}
         >
@@ -141,7 +164,8 @@ function GameRound({ gameId, balance, onBack, onSettle }: GameScreenProps) {
               <Pressable
                 key={nextMode}
                 accessibilityRole="tab"
-                accessibilityState={{ selected: active }}
+                accessibilityState={{ selected: active, disabled: controlsLocked }}
+                disabled={controlsLocked}
                 onPress={() => chooseMode(nextMode)}
                 style={({ pressed }) => [styles.modeButton, active && styles.modeActive, pressed && styles.pressed]}
               >
@@ -167,7 +191,7 @@ function GameRound({ gameId, balance, onBack, onSettle }: GameScreenProps) {
                 const choice = choices[index];
                 const selected = selections.includes(index);
                 const winning = result?.winningChoices.includes(index) ?? false;
-                const unavailable = Boolean(result) || (maxSelections > 1 && !selected && selections.length === maxSelections);
+                const unavailable = controlsLocked || Boolean(result) || (maxSelections > 1 && !selected && selections.length === maxSelections);
                 return (
                   <Pressable
                     key={index}
@@ -225,7 +249,7 @@ function GameRound({ gameId, balance, onBack, onSettle }: GameScreenProps) {
           <View style={styles.stakeRow}>
             {stakes.map((amount) => {
               const active = amount === stake;
-              const unavailable = amount > balance;
+              const unavailable = controlsLocked || amount > balance;
               return (
                 <Pressable
                   key={amount}
@@ -235,7 +259,7 @@ function GameRound({ gameId, balance, onBack, onSettle }: GameScreenProps) {
                   disabled={unavailable}
                   onPress={() => {
                     setStake(amount);
-                    setSettlementFailed(false);
+                    setFailure('');
                   }}
                   style={({ pressed }) => [
                     styles.stakeButton,
@@ -249,20 +273,22 @@ function GameRound({ gameId, balance, onBack, onSettle }: GameScreenProps) {
               );
             })}
           </View>
-          {(settlementFailed || stake > balance) && (
+          {error ? (
             <Text accessibilityLiveRegion="polite" style={styles.error}>
-              {stake > balance ? '试玩宝石不足。' : '本局未结算，请重试。'}
+              {error}
             </Text>
-          )}
+          ) : null}
           <Pressable
             accessibilityRole="button"
             accessibilityState={{ disabled: !canSettle }}
             disabled={!canSettle}
-            onPress={revealRound}
+            onPress={() => { void revealRound(); }}
             style={({ pressed }) => [styles.primaryButton, !canSettle && styles.primaryDisabled, pressed && styles.pressed]}
           >
             <Text style={[styles.primaryLabel, !canSettle && styles.primaryDisabledLabel]}>
-              {selections.length === maxSelections ? '揭晓本局' : `还需选择 ${maxSelections - selections.length} 个`}
+              {submitting ? '结算中…'
+                : retrying ? '重试本局'
+                : selections.length === maxSelections ? '揭晓本局' : `还需选择 ${maxSelections - selections.length} 个`}
             </Text>
           </Pressable>
         </View>
