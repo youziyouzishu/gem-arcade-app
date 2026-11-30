@@ -1,0 +1,18 @@
+{
+  "expo": {
+    "name": "宝石游乐场",
+    "slug": "gem-arcade-app",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#101c18",
+    "ios": {
+      "bundleIdentifier": "com.youziyouzishu.gemarcade",
+      "supportsTablet": true
+    },
+    "android": {
+      "package": "com.youziyouzishu.gemarcade",
+      "predictiveBackGestureEnabled": true
+    }
+  }
+}
