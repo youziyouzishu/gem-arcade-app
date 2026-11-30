@@ -33,12 +33,8 @@ const adminSessions = new Map();
 let loginFailures = 0;
 let loginResetAt = 0;
 
-const adminFiles = new Map([
-  ['/admin/', 'index.html'],
-  ['/admin/styles.css', 'styles.css'],
-  ['/admin/admin.js', 'admin.js'],
-]);
 const adminDirectory = fileURLToPath(new URL('./admin', import.meta.url));
+const adminBuildDirectory = resolve(adminDirectory, 'dist');
 const contentTypes = new Map([
   ['.html', 'text/html; charset=utf-8'],
   ['.css', 'text/css; charset=utf-8'],
@@ -189,6 +185,10 @@ function requestPath(request) {
   if (!validHosts.has(requestedHost) || !target?.startsWith('/') || target.startsWith('//')) {
     throw new ApiError(403, 'FORBIDDEN', '请从本机地址访问。');
   }
+  const rawPath = target.split('?', 1)[0];
+  if (rawPath.includes('\\') || /%(?:2f|5c)|(?:^|\/)(?:\.|%2e){1,2}(?=\/|$)/i.test(rawPath)) {
+    throw new ApiError(400, 'BAD_PATH', '网页路径格式有误。');
+  }
   const base = new URL(`http://${requestedHost}`).origin;
   const url = new URL(target, base);
   if (url.origin !== base) throw new ApiError(403, 'FORBIDDEN', '请从本机地址访问。');
@@ -206,7 +206,7 @@ function containedBy(directory, file) {
   return fromRoot !== '' && fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`) && !isAbsolute(fromRoot);
 }
 
-async function webFile(pathname) {
+async function exportFile(directory, pathname, scope = '') {
   let intended;
   try {
     intended = decodeURIComponent(pathname);
@@ -216,12 +216,24 @@ async function webFile(pathname) {
   if (intended.includes('\\') || intended.includes('\0') || intended.split('/').some((part) => part.startsWith('.'))) {
     return null;
   }
-  const root = await realpath(webDirectory);
-  const candidate = resolve(root, `.${intended === '/' ? '/index.html' : intended}`);
-  if (!containedBy(root, candidate) || !contentTypes.has(extname(candidate))) return null;
+  const root = await realpath(directory);
+  const scopeRoot = resolve(root, scope);
+  const candidate = resolve(root, `.${intended}`);
+  if (!containedBy(scopeRoot, candidate) || !contentTypes.has(extname(candidate))) return null;
   const file = await realpath(candidate);
-  if (!containedBy(root, file)) return null;
+  if (!containedBy(scopeRoot, file)) return null;
   return file;
+}
+
+async function adminFile(pathname) {
+  if (pathname !== '/admin/' && !pathname.startsWith('/admin/assets/')) return null;
+
+  const adminSource = await realpath(adminDirectory);
+  const buildOutput = await realpath(adminBuildDirectory);
+  if (buildOutput !== resolve(adminSource, 'dist')) return null;
+
+  if (pathname === '/admin/') return exportFile(buildOutput, '/index.html');
+  return exportFile(buildOutput, pathname.slice('/admin'.length), 'assets');
 }
 
 async function serveAsset(request, response, pathname) {
@@ -235,17 +247,9 @@ async function serveAsset(request, response, pathname) {
     return;
   }
   try {
-    let file;
-    if (pathname.startsWith('/admin/')) {
-      const filename = adminFiles.get(pathname);
-      if (filename) {
-        const root = await realpath(adminDirectory);
-        const canonicalFile = await realpath(resolve(root, filename));
-        if (containedBy(root, canonicalFile)) file = canonicalFile;
-      }
-    } else {
-      file = await webFile(pathname);
-    }
+    const file = pathname.startsWith('/admin/')
+      ? await adminFile(pathname)
+      : await exportFile(webDirectory, pathname === '/' ? '/index.html' : pathname);
     if (file && ![databaseFile, `${databaseFile}-shm`, `${databaseFile}-wal`].includes(file)) {
       const contentType = contentTypes.get(extname(file));
       if (contentType) {

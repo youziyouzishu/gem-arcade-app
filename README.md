@@ -47,7 +47,7 @@ npm start
 
 [后台界面预览](design/后台界面.jpg)
 
-后台可以查看试玩账号数、累计对局、宝石总余额和最新 50 局记录，并暂停或开启每款游戏。连接版试玩由服务端结算，退出或重启服务后对局和设置仍保存在 SQLite。实名、工会卡商、套餐商城和财务还在设计阶段。
+后台页面用 Vue 3 开发，由 Vite 构建。可以查看试玩账号数、累计对局、宝石总余额和最新 50 局记录，并暂停或开启每款游戏。连接版试玩由服务端结算，退出或重启服务后对局和设置仍保存在 SQLite。实名、工会卡商、套餐商城和财务还在设计阶段。
 
 在 Mac 或 Linux 上，构建连接版试玩后启动本机服务。
 
@@ -58,5 +58,7 @@ export GEM_ADMIN_KEY="$(node -p "require('node:crypto').randomBytes(24).toString
 printf '%s\n' "$GEM_ADMIN_KEY"
 npm run server
 ```
+
+`npm run server` 会先构建管理后台，再启动本机服务。也可以单独运行 `npm run build:admin`，将后台构建到 `server/admin/dist`。
 
 打开 [试玩 App](http://localhost:8772/) 和 [管理后台](http://localhost:8772/admin/)。后台使用终端生成的密钥登录。服务只监听本机，数据库默认在 `server/data/arcade.sqlite`。用 `GEM_PORT` 修改端口，用 `GEM_DB_PATH` 指定数据库文件。单机试玩进度独立保存。
