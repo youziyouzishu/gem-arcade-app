@@ -1,15 +1,9 @@
-import { useRef, useState } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
-import {
-  games,
-  getAllowedStakes,
-  getChoices,
-  getGameRule,
-  getMaxSelections,
-  type GameId,
-  type GameMode,
-} from './games';
-import { TrialServiceError, type RoundResult, type TrialRound } from './remoteProgress';
+import { useEffect, useRef, useState } from 'react';
+import { Image, Pressable, StyleSheet, Text, View } from 'react-native';
+import Icon from '@expo/vector-icons/MaterialCommunityIcons';
+import { games, getAllowedStakes, getChoices, getGameRule, getMaxSelections, type GameId, type GameMode } from './games';
+import { TrialServiceError, type RoundResult, type SharedRound, type TrialRound } from './remoteProgress';
+import { art, colors, headingFont, requestId } from './theme';
 
 type GameScreenProps = {
   gameId: GameId;
@@ -17,352 +11,342 @@ type GameScreenProps = {
   enabled: boolean;
   onBack: () => void;
   onSettle: (round: TrialRound) => Promise<RoundResult>;
+  readSharedRound?: (gameId: GameId, mode: GameMode, roundId?: string) => Promise<SharedRound>;
+  joinRound: (roundId: string, choiceId: number, stake: number, requestId: string) => Promise<SharedRound>;
 };
 
-const modeLabels: Record<GameMode, string> = {
-  normal: '普通',
-  hard: '困难',
-};
-
-const boardLabels: Record<GameId, { select: string; winner: string }> = {
-  escape: { select: '选择舱室', winner: '安全' },
-  guardian: { select: '选择航标', winner: '守护' },
-  gold: { select: '选择山峰', winner: '中选' },
-  boxes: { select: '选择星匣', winner: '中选' },
-};
-
-const columnsByChoiceCount: Record<number, number> = { 6: 3, 8: 4, 30: 5 };
-
-const colors = {
-  background: '#101c18',
-  surface: '#1a2a23',
-  border: '#364b3e',
-  muted: '#a8b8aa',
-  paper: '#f0f1db',
-  accent: '#d8ef82',
-  warning: '#ffc196',
-};
+const modeLabels: Record<GameMode, string> = { normal: '普通', hard: '困难' };
 
 export function GameScreen(props: GameScreenProps) {
   return <GameRound key={props.gameId} {...props} />;
 }
 
-function GameRound({ gameId, balance, enabled, onBack, onSettle }: GameScreenProps) {
+function GameRound({ gameId, balance, enabled, onBack, onSettle, readSharedRound, joinRound }: GameScreenProps) {
   const game = games[gameId];
   const stakes = getAllowedStakes(gameId);
-  const maxSelections = getMaxSelections(gameId);
+  const required = getMaxSelections(gameId);
   const [mode, setMode] = useState<GameMode>('normal');
-  const [selections, setSelections] = useState<number[]>([]);
-  const [stake, setStake] = useState(stakes[0]);
-  const [result, setResult] = useState<RoundResult | null>(null);
+  const [picks, setPicks] = useState<number[]>([]);
+  const [stake, setStake] = useState(stakes.includes(10) ? 10 : stakes[0]);
+  const [instantResult, setInstantResult] = useState<RoundResult | null>(null);
+  const [round, setRound] = useState<SharedRound | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [failure, setFailure] = useState('');
+  const [roundLoadingFailed, setRoundLoadingFailed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [remaining, setRemaining] = useState(0);
+  const roundRef = useRef<SharedRound | null>(null);
+  const pending = useRef<{ command: TrialRound; roundId?: string } | null>(null);
   const busy = useRef(false);
   const settled = useRef(false);
-  const pending = useRef<TrialRound | null>(null);
+  const clockDelta = useRef(0);
+
+  function acceptRound(next: SharedRound) {
+    const old = roundRef.current;
+    if (old?.id !== next.id) {
+      setPicks([]);
+      if (pending.current?.roundId !== next.id) pending.current = null;
+    }
+    if (next.entry && pending.current?.roundId === next.id) pending.current = null;
+    clockDelta.current = next.serverTime - Date.now();
+    roundRef.current = next;
+    setRound(next);
+    setRemaining(Math.max(0, Math.ceil((next.closesAt - next.serverTime) / 1000)));
+  }
+
+  useEffect(() => {
+    if (!readSharedRound) return;
+    let active = true;
+    let loading = false;
+
+    async function poll() {
+      const previous = roundRef.current;
+      if (loading || busy.current || previous?.status === 'settled') return;
+      loading = true;
+      try {
+        const pinnedRoundId = previous?.entry || pending.current?.roundId ? previous?.id : undefined;
+        const next = await readSharedRound!(gameId, mode, pinnedRoundId);
+        if (active && !busy.current && previous === roundRef.current) {
+          acceptRound(next);
+          setRoundLoadingFailed(false);
+        }
+      } catch {
+        if (active && previous === roundRef.current) setRoundLoadingFailed(true);
+      } finally {
+        loading = false;
+      }
+    }
+
+    void poll();
+    const pollTimer = setInterval(() => { void poll(); }, 2000);
+    const clockTimer = setInterval(() => {
+      const live = roundRef.current;
+      if (live) setRemaining(Math.max(0, Math.ceil((live.closesAt - Date.now() - clockDelta.current) / 1000)));
+    }, 250);
+    return () => {
+      active = false;
+      clearInterval(pollTimer);
+      clearInterval(clockTimer);
+    };
+  }, [gameId, mode, readSharedRound, refreshKey]);
 
   const choices = getChoices(gameId, mode);
-  const columns = columnsByChoiceCount[choices.length] ?? 2;
-  const rows: number[][] = [];
-  for (let offset = 0; offset < choices.length; offset += columns) {
-    rows.push(choices.slice(offset, offset + columns).map((_, index) => offset + index));
-  }
-  const retrying = pending.current !== null;
-  const controlsLocked = submitting || retrying || !enabled;
-  const canSettle = !submitting && (retrying || (enabled && selections.length === maxSelections && stake <= balance));
-  const boardLabel = boardLabels[gameId];
-  const error = failure || (!enabled ? '本游戏已暂停试玩。' : stake > balance ? '试玩宝石不足。' : '');
+  const columns = gameId === 'boxes' ? 5 : choices.length === 8 ? 4 : choices.length === 6 ? 3 : 2;
+  const rows = Array.from({ length: Math.ceil(choices.length / columns) }, (_, index) =>
+    choices.slice(index * columns, (index + 1) * columns).map((_, col) => index * columns + col));
+  const selected = round?.entry ? [round.entry.choiceId] : picks;
+  const amount = round?.entry?.stake ?? stake;
+  const outcome = round?.result ?? instantResult;
+  const refund = round?.result?.refunded;
+  const locked = Boolean(outcome || round?.entry || submitting || pending.current || !enabled);
+  const canSubmit = !submitting && (Boolean(pending.current) || (
+    enabled && !locked && selected.length === required && amount <= balance
+    && (!readSharedRound || (round?.status === 'open' && remaining > 0))
+  ));
+  const resultText = refund ? '无人命中，本局投入已退回' : outcome?.won ? '本局胜出' : '本局未命中';
 
-  function resetRound() {
+  function reset() {
     settled.current = false;
     pending.current = null;
-    setResult(null);
-    setSelections([]);
+    roundRef.current = null;
+    setRound(null);
+    setRemaining(0);
+    setPicks([]);
     setFailure('');
-    if (stake > balance) setStake(stakes[0]);
+    setInstantResult(null);
+    setRoundLoadingFailed(false);
+    setRefreshKey((value) => value + 1);
   }
 
-  function chooseMode(nextMode: GameMode) {
-    if (nextMode === mode || busy.current || pending.current) return;
-    setMode(nextMode);
-    resetRound();
+  function chooseMode(next: GameMode) {
+    if (next === mode || busy.current || pending.current || (round?.entry && !outcome)) return;
+    setMode(next);
+    reset();
   }
 
-  function toggleChoice(index: number) {
-    if (busy.current || pending.current || settled.current) return;
-    setSelections((current) => {
-      if (current.includes(index)) return current.filter((choice) => choice !== index);
-      if (maxSelections === 1) return [index];
-      if (current.length === maxSelections) return current;
-      return [...current, index];
+  function choose(index: number) {
+    if (locked || busy.current) return;
+    setFailure('');
+    setPicks((old) => {
+      if (old.includes(index)) return old.filter((id) => id !== index);
+      if (required === 1) return [index];
+      return old.length < required ? [...old, index] : old;
     });
   }
 
-  async function revealRound() {
-    if (!canSettle || busy.current || settled.current) return;
-    busy.current = true;
-    const request = pending.current ?? {
-      requestId: globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
-      gameId,
-      mode,
-      choices: selections,
-      stake,
+  async function submit() {
+    if (!canSubmit || busy.current || settled.current) return;
+    const attempt = pending.current ?? {
+      command: { requestId: requestId(), gameId, mode, choices: [...selected], stake: amount },
+      roundId: round?.id,
     };
-    pending.current = request;
+    pending.current = attempt;
+    busy.current = true;
     setSubmitting(true);
     setFailure('');
     try {
-      const nextResult = await onSettle(request);
-      settled.current = true;
+      if (attempt.roundId) {
+        acceptRound(await joinRound(attempt.roundId, attempt.command.choices[0], attempt.command.stake, attempt.command.requestId));
+      } else {
+        setInstantResult(await onSettle(attempt.command));
+        settled.current = true;
+      }
       pending.current = null;
-      setResult(nextResult);
     } catch (error) {
       if (!(error instanceof TrialServiceError) || !error.retryable) pending.current = null;
-      setFailure(error instanceof TrialServiceError ? error.message : '本局未能揭晓，请重试。');
+      setFailure(error instanceof TrialServiceError ? error.message : '提交失败，请重试。');
     } finally {
-      busy.current = false;
       setSubmitting(false);
+      busy.current = false;
     }
+  }
+
+  function buttonLabel() {
+    if (submitting) return '提交中…';
+    if (pending.current) return '重试提交';
+    if (round?.entry) return '已入局，等待开奖';
+    if (!enabled) return '暂停试玩';
+    if (readSharedRound && !round) return '正在加载对局';
+    if (readSharedRound && remaining === 0) return '等待下一局';
+    if (selected.length !== required) return required === 1 ? '请选择一个位置' : `还需选择 ${required - selected.length} 个`;
+    return readSharedRound ? '确认选择' : '揭晓本局';
   }
 
   return (
     <View style={styles.screen}>
-      <View style={styles.topBar}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="返回游戏大厅"
-          accessibilityState={{ disabled: submitting }}
-          disabled={submitting}
-          onPress={onBack}
-          style={({ pressed }) => [styles.backButton, pressed && styles.pressed]}
-        >
-          <Text style={styles.backArrow}>‹</Text>
-          <Text style={styles.backText}>大厅</Text>
+      <View style={styles.header}>
+        <Pressable accessibilityRole="button" accessibilityLabel="返回游戏大厅" onPress={onBack} disabled={submitting} style={styles.back}>
+          <Icon name="chevron-left" size={32} color={colors.ink} />
         </Pressable>
-        <View accessible accessibilityLabel={`试玩宝石余额 ${balance}`} style={styles.balance}>
-          <Text style={styles.balanceDot}>◆</Text>
-          <Text style={styles.balanceText}>{balance.toLocaleString('zh-CN')}</Text>
-          <Text style={styles.balanceCaption}>试玩宝石</Text>
-        </View>
+        <Text accessibilityRole="header" style={styles.title}>{game.name}</Text>
+        <View style={styles.headerSpacer} />
       </View>
-
-      <View style={styles.hero}>
-        <View style={styles.heroCopy}>
-          <Text accessibilityRole="header" style={styles.title}>{game.name}</Text>
-          <Text style={styles.description}>{game.description}</Text>
-        </View>
-        <View style={[styles.emblem, { backgroundColor: game.darkColor, borderColor: game.color }]}>
-          <Text style={[styles.emblemText, { color: game.color }]}>{game.symbol}</Text>
-        </View>
-      </View>
-
-      {game.modes.length > 1 && (
-        <View style={styles.modeRow}>
-          {game.modes.map((nextMode) => {
-            const active = mode === nextMode;
-            return (
+      <Image source={gameId === 'escape' ? art.round : art[gameId]} style={styles.hero} resizeMode="cover" />
+      <View style={styles.controls}>
+        {game.modes.length > 1 && (
+          <View style={styles.modeBar} accessibilityRole="tablist">
+            {game.modes.map((next) => (
               <Pressable
-                key={nextMode}
+                key={next}
                 accessibilityRole="tab"
-                accessibilityState={{ selected: active, disabled: controlsLocked }}
-                disabled={controlsLocked}
-                onPress={() => chooseMode(nextMode)}
-                style={({ pressed }) => [styles.modeButton, active && styles.modeActive, pressed && styles.pressed]}
+                accessibilityState={{ selected: next === mode, disabled: submitting || Boolean(round?.entry && !outcome) }}
+                onPress={() => chooseMode(next)}
+                style={[styles.mode, next === mode && styles.modeActive]}
               >
-                <Text style={[styles.modeText, active && styles.modeActiveText]}>{modeLabels[nextMode]}</Text>
+                <Text style={[styles.modeLabel, next === mode && styles.modeLabelActive]}>{modeLabels[next]}</Text>
               </Pressable>
-            );
-          })}
-        </View>
-      )}
-
-      <View style={styles.board}>
-        <View style={styles.sectionHeader}>
-          <Text style={styles.sectionTitle}>{boardLabel.select}</Text>
-          <Text style={[styles.counter, selections.length === maxSelections && styles.counterComplete]}>
-            {selections.length}/{maxSelections}
-          </Text>
-        </View>
-        <Text style={styles.rule}>{getGameRule(gameId, mode)}</Text>
+            ))}
+          </View>
+        )}
+        {readSharedRound && !outcome && (
+          <View style={styles.clock} accessible accessibilityLabel={`倒计时 ${remaining} 秒`}>
+            <Text style={styles.clockLabel}>倒计时</Text>
+            <Text style={styles.time}>{round ? remaining : '—'} <Text style={styles.seconds}>秒</Text></Text>
+          </View>
+        )}
+        {gameId === 'boxes' && (
+          <View style={styles.counter}>
+            <Text style={styles.rule}>从 30 个盒子选 15 个，命中返还两倍投入。</Text>
+            <Text style={styles.counterValue}>{selected.length}/15</Text>
+          </View>
+        )}
         <View style={styles.grid}>
           {rows.map((row) => (
             <View key={row[0]} style={styles.gridRow}>
               {row.map((index) => {
-                const choice = choices[index];
-                const selected = selections.includes(index);
-                const winning = result?.winningChoices.includes(index) ?? false;
-                const unavailable = controlsLocked || Boolean(result) || (maxSelections > 1 && !selected && selections.length === maxSelections);
+                const active = selected.includes(index);
+                const winning = outcome?.winningChoices.includes(index);
+                const label = gameId === 'gold' ? choices[index] : String(index + 1).padStart(2, '0');
+                const disabled = locked || (required > 1 && !active && selected.length >= required);
                 return (
                   <Pressable
                     key={index}
-                    accessibilityRole={maxSelections > 1 ? 'checkbox' : 'radio'}
-                    accessibilityLabel={winning ? `${choice}，${boardLabel.winner}` : choice}
-                    accessibilityState={{ checked: selected, disabled: unavailable }}
-                    disabled={unavailable}
-                    onPress={() => toggleChoice(index)}
-                    style={({ pressed }) => [
-                      styles.choice,
-                      gameId === 'boxes' && styles.boxChoice,
-                      selected && styles.choiceSelected,
-                      winning && styles.choiceWinning,
-                      result && selected && !winning && styles.choiceMissed,
-                      pressed && styles.pressed,
-                    ]}
+                    accessibilityRole={required === 1 ? 'radio' : 'checkbox'}
+                    accessibilityLabel={label}
+                    accessibilityState={{ checked: active, disabled }}
+                    disabled={disabled}
+                    onPress={() => choose(index)}
+                    style={({ pressed }) => [styles.choice, gameId === 'boxes' && styles.smallChoice,
+                      active && styles.choiceActive, winning && styles.choiceWinner, pressed && styles.pressed]}
                   >
-                    {gameId !== 'boxes' && (
-                      <Text style={[styles.choiceMark, winning && styles.winningMark]}>
-                        {winning ? boardLabel.winner : '◆'}
-                      </Text>
-                    )}
-                    <Text
-                      adjustsFontSizeToFit
-                      minimumFontScale={0.75}
-                      numberOfLines={1}
-                      style={[styles.choiceLabel, gameId === 'boxes' && styles.boxLabel]}
-                    >
-                      {choice}
-                    </Text>
-                    {selected && <Text style={styles.choiceCheck}>✓</Text>}
+                    <Text numberOfLines={1} adjustsFontSizeToFit style={[styles.choiceLabel, active && styles.choiceLabelActive]}>{label}</Text>
+                    {round && !outcome && <Text style={[styles.roomTotal, active && styles.choiceLabelActive]}>{round.roomTotals[index] ?? 0}</Text>}
                   </Pressable>
                 );
               })}
             </View>
           ))}
         </View>
-      </View>
-
-      {result ? (
-        <View accessibilityLiveRegion="polite" style={[styles.result, result.won && styles.resultWon]}>
-          <Text style={[styles.resultTitle, result.won && styles.resultWonTitle]}>{result.message}</Text>
-          <Text style={styles.resultSummary}>使用 {stake} 宝石 · 返还 {result.payout} 宝石</Text>
-          <Pressable
-            accessibilityRole="button"
-            onPress={resetRound}
-            style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed]}
-          >
-            <Text style={styles.primaryLabel}>再来一局</Text>
-          </Pressable>
-        </View>
-      ) : (
-        <View style={styles.playArea}>
-          <Text style={styles.sectionTitle}>本局使用的试玩宝石</Text>
-          <View style={styles.stakeRow}>
-            {stakes.map((amount) => {
-              const active = amount === stake;
-              const unavailable = controlsLocked || amount > balance;
-              return (
-                <Pressable
-                  key={amount}
-                  accessibilityRole="radio"
-                  accessibilityLabel={`${amount} 颗试玩宝石`}
-                  accessibilityState={{ checked: active, disabled: unavailable }}
-                  disabled={unavailable}
-                  onPress={() => {
-                    setStake(amount);
-                    setFailure('');
-                  }}
-                  style={({ pressed }) => [
-                    styles.stakeButton,
-                    active && styles.stakeActive,
-                    unavailable && styles.stakeUnavailable,
-                    pressed && styles.pressed,
-                  ]}
-                >
-                  <Text style={[styles.stakeText, active && styles.stakeActiveText]}>{amount}</Text>
-                </Pressable>
-              );
-            })}
+        {outcome ? (
+          <View style={styles.result} accessibilityLiveRegion="polite">
+            <Text style={styles.resultTitle}>{resultText}</Text>
+            <Text style={styles.rule}>投入 {amount} 颗 · 返还 {outcome.payout} 颗</Text>
+            <Pressable accessibilityRole="button" onPress={reset} style={styles.primary}>
+              <Text style={styles.primaryLabel}>再来一局</Text>
+            </Pressable>
           </View>
-          {error ? (
-            <Text accessibilityLiveRegion="polite" style={styles.error}>
-              {error}
+        ) : (
+          <>
+            <View style={styles.amount}>
+              <Image source={art.gem} style={styles.gem} />
+              <Text style={styles.amountText}>投入 <Text style={styles.amountNumber}>{amount}</Text> 试玩宝石</Text>
+            </View>
+            {!round?.entry && (
+              <View style={styles.stakes}>
+                {stakes.map((value) => (
+                  <Pressable
+                    key={value}
+                    accessibilityRole="radio"
+                    accessibilityLabel={`${value} 颗试玩宝石`}
+                    accessibilityState={{ checked: value === amount, disabled: locked || value > balance }}
+                    disabled={locked || value > balance}
+                    onPress={() => { setStake(value); setFailure(''); }}
+                    style={[styles.stake, value === amount && styles.stakeActive, value > balance && styles.pressed]}
+                  >
+                    <Text style={styles.stakeText}>{value}</Text>
+                  </Pressable>
+                ))}
+              </View>
+            )}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ disabled: !canSubmit }}
+              disabled={!canSubmit}
+              onPress={() => { void submit(); }}
+              style={[styles.primary, !canSubmit && styles.primaryDisabled]}
+            >
+              <Text style={[styles.primaryLabel, !canSubmit && styles.primaryLabelDisabled]}>{buttonLabel()}</Text>
+            </Pressable>
+          </>
+        )}
+        {failure || roundLoadingFailed ? (
+          <Text accessibilityLiveRegion="polite" style={styles.warning}>{failure || '暂时连不上对局，正在重试。'}</Text>
+        ) : null}
+        {round?.stats && (
+          <View style={styles.stats}>
+            <Text style={styles.statsTitle}>{mode === 'hard' ? '最近 10 局' : '最近 100 局'}</Text>
+            <Text style={styles.rule}>
+              {mode === 'hard'
+                ? round.stats.recentWinners.map((winner) => choices[winner]).join('、') || '还没有开奖结果'
+                : choices.map((label, index) => `${label} ${round.stats?.counts[index] ?? 0} 次`).join(' · ')}
             </Text>
-          ) : null}
-          <Pressable
-            accessibilityRole="button"
-            accessibilityState={{ disabled: !canSettle }}
-            disabled={!canSettle}
-            onPress={() => { void revealRound(); }}
-            style={({ pressed }) => [styles.primaryButton, !canSettle && styles.primaryDisabled, pressed && styles.pressed]}
-          >
-            <Text style={[styles.primaryLabel, !canSettle && styles.primaryDisabledLabel]}>
-              {submitting ? '结算中…'
-                : retrying ? '重试本局'
-                : selections.length === maxSelections ? '揭晓本局' : `还需选择 ${maxSelections - selections.length} 个`}
-            </Text>
-          </Pressable>
-        </View>
-      )}
+          </View>
+        )}
+        <Text style={styles.rule}>{getGameRule(gameId, mode, Boolean(readSharedRound))}</Text>
+      </View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: { width: '100%', maxWidth: 560, gap: 16, paddingTop: 10 },
-  topBar: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
-  backButton: { minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 7, paddingRight: 12 },
-  backArrow: { color: colors.accent, fontSize: 30, lineHeight: 30, fontWeight: '500' },
-  backText: { color: colors.paper, fontSize: 15, fontWeight: '700' },
-  balance: {
-    flexDirection: 'row', alignItems: 'center', gap: 6, borderRadius: 100,
-    backgroundColor: colors.surface, borderColor: colors.border, borderWidth: 1,
-    paddingHorizontal: 12, paddingVertical: 8,
-  },
-  balanceDot: { color: colors.accent, fontSize: 11 },
-  balanceText: { color: colors.paper, fontSize: 15, fontWeight: '800', fontVariant: ['tabular-nums'] },
-  balanceCaption: { color: colors.muted, fontSize: 11 },
-  hero: { flexDirection: 'row', alignItems: 'center', gap: 14, paddingTop: 2, paddingBottom: 3 },
-  heroCopy: { flex: 1, gap: 6 },
-  title: { color: colors.paper, fontSize: 34, lineHeight: 42, fontWeight: '900', letterSpacing: 0.5 },
-  description: { color: colors.muted, fontSize: 14, lineHeight: 21 },
-  emblem: { width: 59, height: 59, borderRadius: 20, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
-  emblemText: { fontSize: 27, lineHeight: 33, fontWeight: '800' },
-  modeRow: { flexDirection: 'row', padding: 3, gap: 3, borderRadius: 15, backgroundColor: colors.surface },
-  modeButton: { flex: 1, minHeight: 44, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
-  modeActive: { backgroundColor: colors.accent },
-  modeText: { color: colors.muted, fontSize: 15, fontWeight: '700' },
-  modeActiveText: { color: colors.background },
-  board: { backgroundColor: colors.surface, borderColor: colors.border, borderWidth: 1, borderRadius: 22, padding: 14, gap: 10 },
-  sectionHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
-  sectionTitle: { color: colors.paper, fontSize: 16, lineHeight: 23, fontWeight: '800' },
-  counter: { color: colors.muted, fontSize: 13, fontVariant: ['tabular-nums'] },
-  counterComplete: { color: colors.accent, fontWeight: '800' },
-  rule: { color: colors.muted, fontSize: 13, lineHeight: 19 },
+  screen: { gap: 0 },
+  header: { minHeight: 64, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 12 },
+  title: { fontFamily: headingFont, fontWeight: '900', color: colors.ink, fontSize: 30 },
+  back: { width: 43, minHeight: 44, alignItems: 'center', justifyContent: 'center' },
+  headerSpacer: { width: 43 },
+  hero: { width: '100%', height: 178, borderBottomLeftRadius: 24, borderBottomRightRadius: 24 },
+  controls: { padding: 15, gap: 13 },
+  modeBar: { flexDirection: 'row', borderWidth: 1, borderColor: colors.border, backgroundColor: '#f5e7d2', borderRadius: 30, padding: 2 },
+  mode: { flex: 1, minHeight: 40, alignItems: 'center', justifyContent: 'center', borderRadius: 24 },
+  modeActive: { backgroundColor: colors.cobalt },
+  modeLabel: { fontSize: 16, fontWeight: '800', color: colors.ink },
+  modeLabelActive: { color: colors.white },
+  clock: { alignItems: 'center', borderWidth: 1, borderColor: colors.brass, borderRadius: 15, paddingVertical: 5 },
+  clockLabel: { color: colors.ink, fontWeight: '800', fontSize: 15 },
+  time: { color: colors.cobalt, fontSize: 52, lineHeight: 58, fontFamily: headingFont, fontWeight: '900', fontVariant: ['tabular-nums'] },
+  seconds: { color: colors.ink, fontSize: 23 },
+  counter: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+  counterValue: { color: colors.cobalt, fontSize: 15, fontWeight: '800' },
   grid: { gap: 7 },
   gridRow: { flexDirection: 'row', gap: 7 },
   choice: {
-    position: 'relative', flex: 1, minWidth: 0, minHeight: 64, gap: 3,
-    alignItems: 'center', justifyContent: 'center', borderRadius: 12,
-    backgroundColor: colors.background, borderColor: colors.border, borderWidth: 1, paddingHorizontal: 6,
+    flex: 1, minHeight: 55, minWidth: 0, borderRadius: 12, gap: 3, borderColor: colors.brass, borderWidth: 1,
+    alignItems: 'center', justifyContent: 'center', backgroundColor: colors.surface, paddingHorizontal: 4,
   },
-  boxChoice: { minHeight: 44 },
-  choiceSelected: { borderColor: colors.accent, backgroundColor: '#334327' },
-  choiceWinning: { borderColor: colors.accent, backgroundColor: '#3d542d' },
-  choiceMissed: { borderColor: colors.warning, backgroundColor: '#48332a' },
-  choiceLabel: { width: '100%', textAlign: 'center', color: colors.paper, fontSize: 13, fontWeight: '700' },
-  boxLabel: { fontVariant: ['tabular-nums'] },
-  choiceMark: { color: colors.muted, fontSize: 10, lineHeight: 13 },
-  winningMark: { color: colors.accent, fontWeight: '800' },
-  choiceCheck: { position: 'absolute', top: 3, right: 5, color: colors.accent, fontSize: 10, fontWeight: '800' },
-  playArea: { gap: 10 },
-  stakeRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
-  stakeButton: {
-    minHeight: 44, minWidth: 44, justifyContent: 'center', alignItems: 'center',
-    paddingHorizontal: 11, backgroundColor: colors.surface, borderColor: colors.border, borderWidth: 1, borderRadius: 11,
-  },
-  stakeActive: { backgroundColor: '#334327', borderColor: colors.accent },
-  stakeUnavailable: { opacity: 0.44 },
-  stakeText: { color: colors.paper, fontSize: 14, fontWeight: '700', fontVariant: ['tabular-nums'] },
-  stakeActiveText: { color: colors.accent },
-  primaryButton: { minHeight: 52, alignItems: 'center', justifyContent: 'center', borderRadius: 15, backgroundColor: colors.accent },
-  primaryDisabled: { backgroundColor: colors.surface, borderColor: colors.border, borderWidth: 1 },
-  primaryLabel: { color: colors.background, fontSize: 16, lineHeight: 22, fontWeight: '900' },
-  primaryDisabledLabel: { color: colors.muted },
-  result: { gap: 9, backgroundColor: colors.surface, borderColor: colors.border, borderWidth: 1, borderRadius: 20, padding: 14 },
-  resultWon: { borderColor: colors.accent },
-  resultTitle: { color: colors.paper, fontSize: 19, lineHeight: 26, fontWeight: '900' },
-  resultWonTitle: { color: colors.accent },
-  resultSummary: { color: colors.muted, fontSize: 13, marginBottom: 4 },
-  error: { color: colors.warning, fontSize: 13, lineHeight: 19 },
-  pressed: { opacity: 0.75 },
+  smallChoice: { minHeight: 41 },
+  choiceLabel: { fontFamily: headingFont, fontWeight: '900', color: colors.ink, fontSize: 19 },
+  choiceActive: { backgroundColor: colors.cobalt, borderColor: colors.cobalt },
+  choiceWinner: { borderWidth: 2, borderColor: colors.brass },
+  choiceLabelActive: { color: colors.white },
+  roomTotal: { fontSize: 10, color: colors.muted, fontVariant: ['tabular-nums'] },
+  amount: { flexDirection: 'row', gap: 8, justifyContent: 'center', alignItems: 'center' },
+  gem: { width: 24, height: 28 },
+  amountText: { color: colors.ink, fontSize: 16, fontWeight: '800' },
+  amountNumber: { color: colors.cobalt, fontSize: 22 },
+  stakes: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, justifyContent: 'center' },
+  stake: { minHeight: 35, paddingHorizontal: 8, minWidth: 36, justifyContent: 'center', alignItems: 'center',
+    borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, borderRadius: 8 },
+  stakeActive: { backgroundColor: colors.paleBlue, borderColor: colors.cobalt },
+  stakeText: { fontSize: 12, fontWeight: '800', color: colors.ink },
+  primary: { minHeight: 48, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.cobalt, borderRadius: 24 },
+  primaryDisabled: { backgroundColor: '#e8ddcb' },
+  primaryLabel: { color: colors.white, fontSize: 17, fontWeight: '900' },
+  primaryLabelDisabled: { color: colors.muted },
+  result: { borderColor: colors.border, borderWidth: 1, borderRadius: 16, padding: 12, backgroundColor: colors.surface, gap: 8 },
+  resultTitle: { color: colors.ink, fontSize: 21, fontWeight: '900' },
+  stats: { borderColor: colors.border, borderWidth: 1, borderRadius: 12, padding: 12, gap: 6 },
+  statsTitle: { color: colors.ink, fontWeight: '800', fontSize: 15 },
+  rule: { flexShrink: 1, color: colors.muted, fontSize: 13, lineHeight: 20 },
+  warning: { color: colors.warning, fontSize: 13 },
+  pressed: { opacity: 0.65 },
 });

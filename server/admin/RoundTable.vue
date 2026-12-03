@@ -7,7 +7,7 @@ defineProps({
   emptyMessage: { type: String, required: true },
 });
 
-const dateFormat = new Intl.DateTimeFormat('zh-CN', {
+const dateFormat = new Intl.DateTimeFormat('sv-SE', {
   year: 'numeric',
   month: '2-digit',
   day: '2-digit',
@@ -18,7 +18,7 @@ const dateFormat = new Intl.DateTimeFormat('zh-CN', {
 </script>
 
 <template>
-  <div v-if="rounds.length" class="table-scroll">
+  <div v-if="rounds.length" class="table-scroll" tabindex="0" role="region" :aria-label="label">
     <table :aria-label="label">
       <thead>
         <tr>

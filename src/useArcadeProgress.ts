@@ -1,13 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { settleRound } from './games';
+import type { GameId, GameMode } from './games';
+import type { BusinessCommand } from './business';
 import { addRound, loadProgress, newProgress, saveProgress, startingBalance, type Progress } from './progress';
 import {
   allGamesEnabled,
   connectPlayer,
+  fetchBusiness,
   fetchProgress,
+  fetchSharedResult,
+  fetchSharedRound,
   playRemoteRound,
   refillRemoteBalance,
   remotePlayEnabled,
+  sendBusinessCommand,
+  submitSharedEntry,
   TrialServiceError,
   type TrialRound,
 } from './remoteProgress';
@@ -160,5 +167,51 @@ export function useArcadeProgress() {
     setRetryCount((count) => count + 1);
   }
 
-  return { progress, enabledGames, loadError, status, retry, play, refill, refresh };
+  const readSharedRound = useCallback(async (gameId: GameId, mode: GameMode, roundId?: string) => {
+    const before = revision.current;
+    const loaded = roundId
+      ? await fetchSharedResult(token.current, roundId)
+      : await fetchSharedRound(token.current, gameId, mode);
+    if (revision.current === before && !mutationPending.current) {
+      setEnabledGames(loaded.enabledGames);
+      applyProgress(loaded.progress);
+    }
+    return loaded.round;
+  }, [applyProgress]);
+
+  async function joinRound(roundId: string, choiceId: number, stake: number, requestId: string) {
+    if (mutationPending.current) throw new TrialServiceError('上一笔操作仍在处理。', 'BUSY', false);
+    mutationPending.current = true;
+    try {
+      const loaded = await submitSharedEntry(token.current, roundId, choiceId, stake, requestId);
+      setEnabledGames(loaded.enabledGames);
+      applyProgress(loaded.progress);
+      return loaded.round;
+    } finally {
+      mutationPending.current = false;
+    }
+  }
+
+  const readBusiness = useCallback(async () => {
+    const before = revision.current;
+    const state = await fetchBusiness(token.current);
+    if (current.current && current.current.balance !== state.balance && revision.current === before && !mutationPending.current) {
+      applyProgress({ ...current.current, balance: state.balance });
+    }
+    return state;
+  }, [applyProgress]);
+
+  async function businessAction(command: BusinessCommand) {
+    if (mutationPending.current) throw new TrialServiceError('上一笔操作仍在处理。', 'BUSY', false);
+    mutationPending.current = true;
+    try {
+      const state = await sendBusinessCommand(token.current, command);
+      if (current.current) applyProgress({ ...current.current, balance: state.balance });
+      return state;
+    } finally {
+      mutationPending.current = false;
+    }
+  }
+
+  return { progress, enabledGames, loadError, status, retry, play, refill, refresh, readSharedRound, joinRound, readBusiness, businessAction };
 }

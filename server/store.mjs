@@ -3,9 +3,11 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { games, settleRound, startingBalance } from '../src/games.ts';
+import { createSharedRounds } from './shared-rounds.mjs';
 
 const historyLimit = 50;
 const randomRange = 2 ** 32;
+const secureRandom = () => randomInt(randomRange) / randomRange;
 
 export class ApiError extends Error {
   constructor(status, code, message) {
@@ -47,7 +49,7 @@ function validateRound({ requestId, gameId, mode, choices, stake }) {
   return { requestId, gameId, mode, choices: [...choices].sort((left, right) => left - right), stake };
 }
 
-export function openStore(databasePath) {
+export function openStore(databasePath, { clock = Date.now, random = secureRandom } = {}) {
   if (databasePath !== ':memory:') mkdirSync(dirname(databasePath), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(databasePath);
   db.exec(`
@@ -90,6 +92,7 @@ export function openStore(databasePath) {
 
   const insertPlayer = db.prepare('INSERT INTO players(id, token_digest, balance) VALUES (?, ?, ?)');
   const findPlayer = db.prepare('SELECT id, balance, next_round_id FROM players WHERE token_digest = ?');
+  const findPlayerById = db.prepare('SELECT id, balance, next_round_id FROM players WHERE id = ?');
   const refillPlayer = db.prepare('UPDATE players SET balance = ? WHERE id = ? AND balance = 0');
   const updateBalance = db.prepare('UPDATE players SET balance = ?, next_round_id = ? WHERE id = ?');
   const findReplay = db.prepare('SELECT command, result FROM rounds WHERE player_id = ? AND request_id = ?');
@@ -110,6 +113,25 @@ export function openStore(databasePath) {
   `);
   const playerStats = db.prepare('SELECT COUNT(*) AS players, COALESCE(SUM(balance), 0) AS gemsInPlay FROM players');
   const roundStats = db.prepare('SELECT COUNT(*) AS rounds FROM rounds');
+  const sharedRounds = createSharedRounds(db, {
+    ApiError,
+    isEnabled: gameId => Boolean(getGame.get(gameId).enabled),
+    recordResult(round, entry, result) {
+      const player = findPlayerById.get(entry.player_id);
+      const balance = player.balance + result.payout;
+      const nextRoundId = player.next_round_id + 1;
+      if (!Number.isSafeInteger(balance) || !Number.isSafeInteger(nextRoundId)) {
+        throw new ApiError(409, 'LIMIT_REACHED', '已达到试玩记录或宝石上限。');
+      }
+      const command = JSON.stringify({ roundId: round.id, choiceId: entry.choice_id, stake: entry.stake });
+      addRound.run(
+        player.id, player.next_round_id, `shared/${entry.request_id}`, command, round.game_id, round.mode,
+        round.closes_at, entry.stake, result.payout, Number(result.won), JSON.stringify(result),
+      );
+      updateBalance.run(balance, nextRoundId, player.id);
+    },
+    random,
+  });
 
   function transaction(operation, write = true) {
     db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN');
@@ -144,7 +166,20 @@ export function openStore(databasePath) {
     };
   }
 
+  function withSharedRound(token, operation) {
+    return transaction(() => {
+      const { id } = requirePlayer(token);
+      const time = clock();
+      sharedRounds.settleDue(time);
+      const round = operation(id, time);
+      return { round, ...playerState(findPlayerById.get(id)) };
+    });
+  }
+
   return {
+    get database() {
+      return db;
+    },
     createPlayer() {
       const token = randomBytes(32).toString('base64url');
       return transaction(() => {
@@ -153,11 +188,18 @@ export function openStore(databasePath) {
       });
     },
     playerProgress(token) {
-      return transaction(() => playerState(requirePlayer(token)), false);
+      return transaction(() => {
+        const { id } = requirePlayer(token);
+        sharedRounds.settleDue(clock());
+        return playerState(findPlayerById.get(id));
+      });
     },
     playRound(token, body) {
       return transaction(() => {
-        const player = requirePlayer(token);
+        const { id } = requirePlayer(token);
+        const time = clock();
+        sharedRounds.settleDue(time);
+        const player = findPlayerById.get(id);
         const { requestId, gameId, mode, choices, stake } = validateRound(body);
         const command = JSON.stringify({ gameId, mode, choices, stake });
         const replay = findReplay.get(player.id, requestId);
@@ -170,7 +212,7 @@ export function openStore(databasePath) {
 
         let result;
         try {
-          result = settleRound(gameId, mode, choices, stake, () => randomInt(randomRange) / randomRange);
+          result = settleRound(gameId, mode, choices, stake, random);
         } catch (error) {
           if (error instanceof RangeError) throw new ApiError(400, 'BAD_REQUEST', error.message);
           throw error;
@@ -181,18 +223,35 @@ export function openStore(databasePath) {
         }
 
         addRound.run(
-          player.id, player.next_round_id, requestId, command, gameId, mode, Date.now(),
+          player.id, player.next_round_id, requestId, command, gameId, mode, time,
           stake, result.payout, Number(result.won), JSON.stringify(result),
         );
         updateBalance.run(balance, player.next_round_id + 1, player.id);
         return { ...playerState(requirePlayer(token)), result };
       });
     },
+    tickSharedRounds() {
+      return transaction(() => sharedRounds.tick(clock()));
+    },
+    currentSharedRound(token, gameId, mode) {
+      return withSharedRound(token, (id, time) => sharedRounds.current(gameId, mode, id, time));
+    },
+    enterSharedRound(token, roundId, body) {
+      return withSharedRound(token, (id, time) => sharedRounds.enter(roundId, findPlayerById.get(id), body, time));
+    },
+    sharedRoundResult(token, roundId) {
+      return withSharedRound(token, (id, time) => sharedRounds.result(roundId, id, time));
+    },
     refill(token) {
       return transaction(() => {
-        const player = requirePlayer(token);
-        refillPlayer.run(startingBalance, player.id);
-        return playerState(requirePlayer(token));
+        const { id } = requirePlayer(token);
+        sharedRounds.settleDue(clock());
+        const player = findPlayerById.get(id);
+        if (player.balance === 0 && sharedRounds.hasPendingEntry(id)) {
+          throw new ApiError(409, 'ROUND_PENDING', '请等待当前轮次结算后再领取试玩宝石。');
+        }
+        refillPlayer.run(startingBalance, id);
+        return playerState(findPlayerById.get(id));
       });
     },
     adminOverview() {

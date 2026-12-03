@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ApiError, digest, openStore } from './store.mjs';
+import { openBusinessStore } from './business.mjs';
 
 const host = '127.0.0.1';
 const port = Number(process.env.GEM_PORT ?? 8772);
@@ -22,6 +23,7 @@ const configuredDatabase = process.env.GEM_DB_PATH ?? fileURLToPath(new URL('./d
 const databasePath = configuredDatabase === ':memory:' ? configuredDatabase : resolve(configuredDatabase);
 const webDirectory = resolve(process.env.GEM_WEB_DIR ?? fileURLToPath(new URL('../dist', import.meta.url)));
 const store = openStore(databasePath);
+const business = openBusinessStore(databasePath, { db: store.database });
 const databaseFile = databasePath === ':memory:' ? null : realpathSync(databasePath);
 const validHosts = new Set([`${host}:${port}`, `localhost:${port}`]);
 if (port === 80) {
@@ -149,12 +151,31 @@ const api = new Map([
   }]],
   ['/api/player/rounds', ['POST', async (request, response) => {
     const body = await readJson(request);
+    if (['escape', 'guardian', 'gold'].includes(body.gameId)) {
+      throw new ApiError(409, 'SHARED_ROUND_REQUIRED', '此玩法已改为全服对局，请更新 App。');
+    }
     json(response, 200, store.playRound(playerToken(request), body));
   }]],
   ['/api/player/refill', ['POST', async (request, response) => {
     await readJson(request);
     json(response, 200, store.refill(playerToken(request)));
   }]],
+  ['/api/player/shared/current', ['GET', (request, response) => {
+    const params = new URL(request.url, 'http://localhost').searchParams;
+    json(response, 200, store.currentSharedRound(playerToken(request), params.get('gameId'), params.get('mode')));
+  }]],
+  ['/api/player/shared/enter', ['POST', async (request, response) => {
+    const { roundId, ...entry } = await readJson(request);
+    json(response, 200, store.enterSharedRound(playerToken(request), roundId, entry));
+  }]],
+  ['/api/player/shared/result', ['GET', (request, response) => {
+    const params = new URL(request.url, 'http://localhost').searchParams;
+    json(response, 200, store.sharedRoundResult(playerToken(request), params.get('roundId')));
+  }]],
+  ['/api/player/business', [new Map([
+    ['GET', (request, response) => json(response, 200, business.playerState(playerToken(request)))],
+    ['POST', async (request, response) => json(response, 200, business.playerAction(playerToken(request), await readJson(request)))],
+  ])]],
   ['/api/admin/login', ['POST', async (request, response) => {
     const { key } = await readJson(request);
     login(request, response, key);
@@ -171,6 +192,18 @@ const api = new Map([
     requireAdmin(request);
     json(response, 200, store.adminOverview());
   }]],
+  ['/api/admin/business', [new Map([
+    ['GET', (request, response) => {
+      requireAdmin(request);
+      json(response, 200, business.adminState());
+    }],
+    ['POST', async (request, response) => {
+      requireAdmin(request);
+      const body = await readJson(request);
+      requireAdmin(request);
+      json(response, 200, business.adminAction(body));
+    }],
+  ])]],
   ['/api/admin/games', ['PATCH', async (request, response) => {
     requireAdmin(request);
     const { gameId, enabled } = await readJson(request);
@@ -275,9 +308,10 @@ const server = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, as
     }
     const route = api.get(pathname);
     if (!route) throw new ApiError(404, 'NOT_FOUND', '接口不存在。');
-    const [method, handler] = route;
-    if (request.method !== method) {
-      response.setHeader('Allow', method);
+    const [method, action] = route;
+    const handler = method instanceof Map ? method.get(request.method) : request.method === method ? action : null;
+    if (!handler) {
+      response.setHeader('Allow', method instanceof Map ? [...method.keys()].join(', ') : method);
       throw new ApiError(405, 'METHOD_NOT_ALLOWED', '此接口不支持该操作。');
     }
     await handler(request, response);
@@ -292,13 +326,26 @@ const server = createServer({ requestTimeout: 15000, headersTimeout: 10000 }, as
   }
 });
 
+store.tickSharedRounds();
+const roundClock = setInterval(() => {
+  try {
+    store.tickSharedRounds();
+  } catch (error) {
+    console.error('Shared round settlement failed:', error);
+  }
+}, 1000).unref();
+
 server.listen(port, host, () => {
   console.log(`Gem Arcade App is running at http://localhost:${port}/`);
   console.log(`Admin console: http://localhost:${port}/admin/`);
 });
 
 function close() {
-  server.close(() => store.close());
+  clearInterval(roundClock);
+  server.close(() => {
+    business.close();
+    store.close();
+  });
 }
 process.once('SIGINT', close);
 process.once('SIGTERM', close);

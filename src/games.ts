@@ -31,11 +31,12 @@ const hardMountains = goldMountains.slice(0, 2)
 const boxLabels = Array.from({ length: 30 }, (_, index) => String(index + 1).padStart(2, '0'))
 
 const poolRule = '每处都有模拟参与者。胜出返还投入，并按投入占胜出方总投入的比例分得落选方宝石，分得数量向下取整。'
+const sharedPoolRule = '每位玩家只能选一处。胜出返还投入，同时按投入份额瓜分落选方的宝石。无人胜出时退回所有玩家的投入。'
 
 export const games: Record<GameId, Game> = {
   escape: {
     id: 'escape',
-    name: '星舰撤离',
+    name: '大逃生',
     short: '选一间安全舱',
     description: '选一间舱室，在星暴来临前找到安全位置。',
     color: '#ffb87c',
@@ -45,7 +46,7 @@ export const games: Record<GameId, Game> = {
   },
   guardian: {
     id: 'guardian',
-    name: '星图守卫',
+    name: '神尊护体',
     short: '寻找护盾覆盖的航标',
     description: '选一座航标，看看这轮护盾会覆盖哪些位置。',
     color: '#9cebea',
@@ -55,7 +56,7 @@ export const games: Record<GameId, Game> = {
   },
   gold: {
     id: 'gold',
-    name: '点金试炼',
+    name: '点石成金',
     short: '猜哪一座山会亮起',
     description: '选一座山峰，猜中吸收金光的位置。',
     color: '#ffd884',
@@ -65,7 +66,7 @@ export const games: Record<GameId, Game> = {
   },
   boxes: {
     id: 'boxes',
-    name: '星匣寻宝',
+    name: '宝石盲盒',
     short: '从 30 个盒子选 15 个',
     description: '从 30 个星匣中选 15 个，找到唯一装着宝石的星匣。',
     color: '#cfb2ff',
@@ -98,14 +99,15 @@ export function getAllowedStakes(gameId: GameId): readonly number[] {
   return gameId === 'boxes' ? boxStakes : roomStakes
 }
 
-export function getGameRule(gameId: GameId, mode: GameMode): string {
+export function getGameRule(gameId: GameId, mode: GameMode, shared = false): string {
+  const pool = shared ? sharedPoolRule : poolRule
   switch (gameId) {
     case 'escape':
-      return `8 间舱室随机淘汰 ${mode === 'hard' ? 4 : 1} 间。${poolRule}`
+      return `8 个房间随机淘汰 ${mode === 'hard' ? 4 : 1} 个。${pool}`
     case 'guardian':
-      return `8 座航标随机保护 1 到 7 座。${poolRule}`
+      return `8 个房间随机保护 1 到 7 个。${pool}`
     case 'gold':
-      return `${mode === 'hard' ? 2 : 6} 座山峰随机点亮一座。${poolRule}`
+      return `${mode === 'hard' ? 2 : 6} 座山峰随机点亮一座。${pool}`
     case 'boxes':
       return '30 个星匣中只有 1 个装有宝石。选满 15 个，猜中时返还两倍投入。'
   }
@@ -142,6 +144,14 @@ function drawWinners(
 
   const count = gameId === 'guardian' ? 1 + randomIndex(choices.length - 1, random) : 1
   return drawChoices(choices, count, random)
+}
+
+export function drawRoundWinningChoices(
+  gameId: GameId,
+  mode: GameMode,
+  random: () => number = Math.random,
+): number[] {
+  return drawWinners(gameId, mode, getChoices(gameId, mode).map((_, index) => index), random)
 }
 
 function calculatePoolPayout(

@@ -2,6 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Platform } from 'react-native';
 import type { GameId, GameMode, settleRound } from './games';
 import type { Progress } from './progress';
+import type { BusinessCommand, BusinessState } from './business';
 
 const configuredUrl = process.env.EXPO_PUBLIC_API_URL?.trim();
 const endpoint = configuredUrl === '/'
@@ -26,6 +27,20 @@ export type TrialRound = {
 };
 
 export type RoundResult = ReturnType<typeof settleRound>;
+
+export type SharedRound = {
+  id: string;
+  gameId: GameId;
+  mode: GameMode;
+  status: 'open' | 'settled';
+  opensAt: number;
+  closesAt: number;
+  serverTime: number;
+  roomTotals: Record<number, number>;
+  entry: { choiceId: number; stake: number } | null;
+  result: { winningChoices: number[]; payout: number; refunded: boolean; won: boolean } | null;
+  stats: { counts: number[]; recentWinners: number[] } | null;
+};
 
 type RemoteProgress = {
   progress: Progress;
@@ -97,4 +112,24 @@ export function playRemoteRound(token: string, round: TrialRound) {
 
 export function refillRemoteBalance(token: string) {
   return request<RemoteProgress>('refill', token, {});
+}
+
+export function fetchSharedRound(token: string, gameId: GameId, mode: GameMode) {
+  return request<RemoteProgress & { round: SharedRound }>(`shared/current?gameId=${gameId}&mode=${mode}`, token);
+}
+
+export function submitSharedEntry(token: string, roundId: string, choiceId: number, stake: number, requestId: string) {
+  return request<RemoteProgress & { round: SharedRound }>('shared/enter', token, { roundId, choiceId, stake, requestId });
+}
+
+export function fetchSharedResult(token: string, roundId: string) {
+  return request<RemoteProgress & { round: SharedRound }>(`shared/result?roundId=${encodeURIComponent(roundId)}`, token);
+}
+
+export function fetchBusiness(token: string) {
+  return request<BusinessState>('business', token);
+}
+
+export function sendBusinessCommand(token: string, command: BusinessCommand) {
+  return request<BusinessState>('business', token, command);
 }
